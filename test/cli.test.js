@@ -1,7 +1,11 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { getConfigDir, normalizeIds, parseArgs } = require("../bin/gxyun-pan.js");
+const {
+  getConfigDir,
+  normalizeIds,
+  parseArgs,
+} = require("../bin/gxyun-pan.js");
 
 test("parseArgs handles flags, repeated flags, and positionals", () => {
   const parsed = parseArgs([
@@ -41,4 +45,9 @@ test("getConfigDir honors XDG_CONFIG_HOME", () => {
       process.env.XDG_CONFIG_HOME = previous;
     }
   }
+});
+
+test("parseArgs supports dashed auth mode flag", () => {
+  const parsed = parseArgs(["ls", "--auth-mode", "query"]);
+  assert.equal(parsed.options.authMode, "query");
 });

@@ -229,7 +229,11 @@ async function request(action, { apiKey, authMode = "header", json, formData } =
   }
 
   if (typeof payload === "object" && payload !== null && payload.code !== 0) {
-    throw new Error(`API ${payload.code}: ${payload.message || "Unknown error"}`);
+    const error = new Error(`API ${payload.code}: ${payload.message || "Unknown error"}`);
+    error.apiPayload = payload;
+    error.apiCode = payload.code;
+    error.apiMessage = payload.message || "Unknown error";
+    throw error;
   }
 
   return payload;
@@ -291,11 +295,29 @@ async function handleCommand(command, positionals, options) {
 
   switch (command) {
     case "init-root":
-      return request("createUserDirectory", {
-        apiKey,
-        authMode,
-        json: options.folderPrefix ? { folder_prefix: options.folderPrefix } : {},
-      });
+      try {
+        return await request("createUserDirectory", {
+          apiKey,
+          authMode,
+          json: options.folderPrefix ? { folder_prefix: options.folderPrefix } : {},
+        });
+      } catch (error) {
+        if (
+          error.apiCode === 500 &&
+          typeof error.apiMessage === "string" &&
+          error.apiMessage.includes("已经有同名文件夹")
+        ) {
+          return {
+            code: 0,
+            message: "根目录已存在",
+            data: {
+              already_exists: true,
+            },
+          };
+        }
+
+        throw error;
+      }
     case "check-subscription":
       return request("checkSubscription", { apiKey, authMode, json: {} });
     case "ls":
@@ -313,7 +335,8 @@ async function handleCommand(command, positionals, options) {
         authMode,
         json: {
           folder_name: positionals[1],
-          ...(options.parent ? { parent_folder_id: Number(options.parent) } : {}),
+          parent_folder_id:
+            options.parent !== undefined ? Number(options.parent) : 0,
         },
       });
     case "upload": {
