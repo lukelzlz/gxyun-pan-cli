@@ -2,7 +2,7 @@
 
 观星云云盘的命令行工具，适用于 macOS 和 Linux。
 
-这个实现使用原生 Node.js `fetch`、`FormData` 和 `File`，运行时不依赖第三方库；仓库里额外接入了 `pkg` 作为打包工具，用来产出 macOS 和 Linux 单文件可执行程序。
+这个实现使用 Node.js 原生 `http`/`https` 请求和流式 `multipart` 上传，运行时不依赖第三方业务库；仓库里额外接入了 `pkg` 作为打包工具，用来产出 macOS 和 Linux 单文件可执行程序。
 
 ## 要求
 
@@ -49,7 +49,7 @@ npm run build:linux
 npm run build:linux-x64
 ```
 
-一次构建两个目标：
+一次构建全部目标：
 
 ```bash
 npm run build
@@ -147,6 +147,37 @@ gxyun-pan upload ./demo.png
 gxyun-pan upload ./demo.png --folder 123
 ```
 
+大文件会自动在本地生成分卷 zip 后逐片上传，默认分片大小是 `500MB`：
+
+```bash
+gxyun-pan upload ./mc_full_backup.zip
+gxyun-pan upload ./mc_full_backup.zip --split-size-mb 500
+gxyun-pan upload ./my-folder --split-size-mb 500
+```
+
+运行时会输出进度信息，例如：
+
+```text
+[gxyun-pan] Preparing upload for mc_full_backup.zip (8.58 GB)
+[gxyun-pan] Creating split zip for mc_full_backup.zip with 500 MB parts...
+[gxyun-pan] Created 18 archive part(s): mc_full_backup.zip.z01, ...
+[gxyun-pan] Starting multipart upload of 18 part(s).
+[gxyun-pan] Uploading part 1/18: mc_full_backup.zip.z01
+```
+
+说明：
+
+- 小于分片阈值的普通文件会直接上传
+- 大于阈值的文件会先切成 zip 分卷再逐片上传
+- 目录上传也会先打成分卷 zip
+- 默认上传成功后会清理临时分卷文件
+
+如果你想保留本地生成的分卷文件，便于断点观察或手工重传：
+
+```bash
+gxyun-pan upload ./mc_full_backup.zip --keep-parts
+```
+
 删除到回收站：
 
 ```bash
@@ -190,11 +221,13 @@ gxyun-pan raw checkSubscription
 
 ## 输出
 
-所有命令统一输出格式化 JSON，便于：
+命令的最终结果统一输出格式化 JSON，便于：
 
 - 直接阅读
 - 用 `jq` 进一步处理
 - 后续接 shell 脚本
+
+对于耗时较长的上传任务，运行过程中的状态日志会输出到 `stderr`，不会污染最终的 JSON 结果。
 
 示例：
 
@@ -213,4 +246,4 @@ npm test
 - `download` 命令
 - 表格化输出模式
 - Shell completion
-- `pkg` / `nexe` 单文件打包流程
+- 上传重试与断点续传

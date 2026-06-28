@@ -1,14 +1,40 @@
 #!/usr/bin/env node
 
-const { mkdir, readFile, stat, writeFile } = require("node:fs/promises");
+const { createReadStream } = require("node:fs");
+const { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } = require("node:fs/promises");
+const http = require("node:http");
+const https = require("node:https");
 const os = require("node:os");
 const path = require("node:path");
 const process = require("node:process");
+const { execFile } = require("node:child_process");
+const { Readable } = require("node:stream");
+const { promisify } = require("node:util");
+
+const execFileAsync = promisify(execFile);
 
 const API_ROOT =
   "https://www.guanxingyun.com/addons?_plugin=gxyun_pan&_controller=index&_action=";
 const CONFIG_DIR_NAME = "gxyun-pan-cli";
 const CONFIG_FILE_NAME = "config.json";
+const DEFAULT_SPLIT_SIZE_MB = 500;
+
+function formatBytes(bytes) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unitIndex = 0;
+
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+
+  return `${value.toFixed(unitIndex === 0 ? 0 : 2)} ${units[unitIndex]}`;
+}
+
+function logInfo(message) {
+  console.error(`[gxyun-pan] ${message}`);
+}
 
 function getConfigDir() {
   if (process.env.XDG_CONFIG_HOME) {
@@ -68,7 +94,7 @@ Core commands:
   gxyun-pan check-subscription
   gxyun-pan ls [folderId]
   gxyun-pan mkdir <folderName> [--parent <folderId>]
-  gxyun-pan upload <filePath> [--folder <folderId>]
+  gxyun-pan upload <filePath> [--folder <folderId>] [--split-size-mb <mb>] [--keep-parts]
   gxyun-pan delete [--file <id>]... [--folder <id>]...
   gxyun-pan trash
   gxyun-pan recover [--file <id>]... [--folder <id>]...
@@ -179,7 +205,160 @@ async function resolveAuthMode(cliOptions) {
   return config.authMode || "header";
 }
 
-async function request(action, { apiKey, authMode = "header", json, formData } = {}) {
+function encodeMultipartField(boundary, name, value) {
+  return Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`,
+  );
+}
+
+function encodeMultipartFileHeader(boundary, fieldName, fileName) {
+  return Buffer.from(
+    `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="${fieldName}"; filename="${fileName}"\r\n` +
+      "Content-Type: application/octet-stream\r\n\r\n",
+  );
+}
+
+function buildUploadStream(filePath, fileName, folderId) {
+  const boundary = `----gxyunpan${Date.now().toString(16)}${Math.random()
+    .toString(16)
+    .slice(2)}`;
+  const parts = [];
+
+  if (folderId !== undefined) {
+    parts.push(encodeMultipartField(boundary, "folder_id", String(folderId)));
+  }
+
+  parts.push(encodeMultipartFileHeader(boundary, "file", fileName));
+
+  const closing = Buffer.from(`\r\n--${boundary}--\r\n`);
+
+  return {
+    boundary,
+    headerBuffers: parts,
+    filePath,
+    closingBuffer: closing,
+  };
+}
+
+async function* iterateUploadBody(upload) {
+  for (const buffer of upload.headerBuffers) {
+    yield buffer;
+  }
+
+  for await (const chunk of createReadStream(upload.filePath)) {
+    yield chunk;
+  }
+
+  yield upload.closingBuffer;
+}
+
+async function ensureZipAvailable() {
+  try {
+    await execFileAsync("zip", ["-v"]);
+  } catch (error) {
+    throw new Error("`zip` command is required for automatic split uploads.");
+  }
+}
+
+async function createSplitArchive(sourcePath, splitSizeMb) {
+  await ensureZipAvailable();
+
+  const absoluteSourcePath = path.resolve(sourcePath);
+  const sourceName = path.basename(absoluteSourcePath);
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "gxyun-pan-split-"));
+  const archiveBase = `${sourceName}.zip`;
+  const archivePath = path.join(tempDir, archiveBase);
+
+  try {
+    logInfo(
+      `Creating split zip for ${sourceName} with ${splitSizeMb} MB parts...`,
+    );
+    await execFileAsync(
+      "zip",
+      ["-r", "-s", `${splitSizeMb}m`, archivePath, sourceName],
+      {
+        cwd: path.dirname(absoluteSourcePath),
+        maxBuffer: 10 * 1024 * 1024,
+      },
+    );
+
+    const entries = await readdir(tempDir);
+    const parts = entries
+      .filter((entry) => entry === archiveBase || /\.z\d\d$/i.test(entry))
+      .sort((left, right) => left.localeCompare(right, undefined, { numeric: true }))
+      .map((entry) => path.join(tempDir, entry));
+
+    if (parts.length === 0) {
+      throw new Error("Split archive creation produced no parts.");
+    }
+
+    logInfo(
+      `Created ${parts.length} archive part(s): ${parts
+        .map((part) => path.basename(part))
+        .join(", ")}`,
+    );
+
+    return {
+      tempDir,
+      archivePath,
+      parts,
+    };
+  } catch (error) {
+    await rm(tempDir, { recursive: true, force: true });
+    throw new Error(`Failed to create split zip: ${error.message}`);
+  }
+}
+
+async function sendRequest(url, { method, headers, body }) {
+  const client = url.protocol === "https:" ? https : http;
+
+  return new Promise((resolve, reject) => {
+    const req = client.request(
+      url,
+      {
+        method,
+        headers,
+      },
+      (res) => {
+        const chunks = [];
+
+        res.on("data", (chunk) => {
+          chunks.push(chunk);
+        });
+
+        res.on("end", () => {
+          resolve({
+            statusCode: res.statusCode || 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          });
+        });
+      },
+    );
+
+    req.on("error", (error) => {
+      reject(error);
+    });
+
+    if (body === undefined) {
+      req.end();
+      return;
+    }
+
+    if (typeof body === "string" || Buffer.isBuffer(body)) {
+      req.end(body);
+      return;
+    }
+
+    body.on("error", (error) => {
+      req.destroy(error);
+    });
+    body.pipe(req);
+  });
+}
+
+async function request(action, { apiKey, authMode = "header", json, body, bodyHeaders } = {}) {
   if (!apiKey) {
     throw new Error(
       "Missing API key. Use --api-key, GXYUN_API_KEY, or `gxyun-pan config set-api-key`.",
@@ -197,11 +376,14 @@ async function request(action, { apiKey, authMode = "header", json, formData } =
     headers,
   };
 
-  if (formData) {
-    init.body = formData;
+  if (body !== undefined) {
+    if (bodyHeaders) {
+      Object.assign(headers, bodyHeaders);
+    }
   } else {
     headers["Content-Type"] = "application/json";
-    init.body = JSON.stringify(json ?? {});
+    body = JSON.stringify(json ?? {});
+    headers["Content-Length"] = String(Buffer.byteLength(body));
   }
 
   if (authMode === "header") {
@@ -213,19 +395,36 @@ async function request(action, { apiKey, authMode = "header", json, formData } =
     url.searchParams.set("api_key", apiKey);
   }
 
-  const response = await fetch(url, init);
-  const contentType = response.headers.get("content-type") || "";
-  const payload = contentType.includes("application/json")
-    ? await response.json()
-    : await response.text();
+  let response;
+  try {
+    response = await sendRequest(url, {
+      method: "POST",
+      headers,
+      body,
+    });
+  } catch (error) {
+    throw new Error(`Network error: ${error.message}`);
+  }
 
-  if (!response.ok) {
+  const contentType = response.headers["content-type"] || "";
+  const rawBody = response.body.toString("utf8");
+  let payload = rawBody;
+
+  if (contentType.includes("application/json")) {
+    try {
+      payload = JSON.parse(rawBody);
+    } catch (error) {
+      throw new Error(`Invalid JSON response: ${error.message}`);
+    }
+  }
+
+  if (response.statusCode < 200 || response.statusCode >= 300) {
     const message =
       typeof payload === "object" && payload !== null
         ? payload.message || JSON.stringify(payload)
         : String(payload);
 
-    throw new Error(`HTTP ${response.status}: ${message}`);
+    throw new Error(`HTTP ${response.statusCode}: ${message}`);
   }
 
   if (typeof payload === "object" && payload !== null && payload.code !== 0) {
@@ -237,6 +436,89 @@ async function request(action, { apiKey, authMode = "header", json, formData } =
   }
 
   return payload;
+}
+
+async function uploadFile(apiKey, authMode, filePath, folderId) {
+  const absolutePath = path.resolve(filePath);
+  const fileStat = await stat(absolutePath);
+  logInfo(`Uploading ${path.basename(absolutePath)} (${formatBytes(fileStat.size)})...`);
+  const upload = buildUploadStream(
+    absolutePath,
+    path.basename(absolutePath),
+    folderId,
+  );
+  const headerLength = upload.headerBuffers.reduce(
+    (total, buffer) => total + buffer.length,
+    0,
+  );
+  const contentLength = headerLength + fileStat.size + upload.closingBuffer.length;
+  const body = Readable.from(iterateUploadBody(upload));
+
+  return request("uploadUserFile", {
+    apiKey,
+    authMode,
+    body,
+    bodyHeaders: {
+      "Content-Type": `multipart/form-data; boundary=${upload.boundary}`,
+      "Content-Length": String(contentLength),
+    },
+  });
+}
+
+async function uploadWithAutoSplit(apiKey, authMode, sourcePath, options = {}) {
+  const absolutePath = path.resolve(sourcePath);
+  const sourceStat = await stat(absolutePath);
+  logInfo(`Preparing upload for ${path.basename(absolutePath)} (${formatBytes(sourceStat.size)})`);
+  const folderId = options.folder !== undefined ? Number(options.folder) : undefined;
+  const splitSizeMb =
+    options.splitSizeMb !== undefined ? Number(options.splitSizeMb) : DEFAULT_SPLIT_SIZE_MB;
+  const splitThresholdBytes = splitSizeMb * 1024 * 1024;
+
+  if (!Number.isFinite(splitSizeMb) || splitSizeMb <= 0) {
+    fail("`--split-size-mb` must be a positive number.");
+  }
+
+  if (sourceStat.isFile() && sourceStat.size <= splitThresholdBytes) {
+    logInfo("File is within single-upload size threshold, uploading directly.");
+    return uploadFile(apiKey, authMode, absolutePath, folderId);
+  }
+
+  const archive = await createSplitArchive(absolutePath, splitSizeMb);
+
+  try {
+    const uploads = [];
+    logInfo(`Starting multipart upload of ${archive.parts.length} part(s).`);
+
+    for (const [index, partPath] of archive.parts.entries()) {
+      logInfo(
+        `Uploading part ${index + 1}/${archive.parts.length}: ${path.basename(partPath)}`,
+      );
+      const response = await uploadFile(apiKey, authMode, partPath, folderId);
+      uploads.push({
+        file: path.basename(partPath),
+        response,
+      });
+    }
+
+    logInfo("All parts uploaded successfully.");
+
+    return {
+      code: 0,
+      message: "split upload success",
+      data: {
+        splitSizeMb,
+        source: path.basename(absolutePath),
+        parts: uploads,
+      },
+    };
+  } finally {
+    if (!options.keepParts) {
+      logInfo("Cleaning up temporary split archive files.");
+      await rm(archive.tempDir, { recursive: true, force: true });
+    } else {
+      logInfo(`Keeping split archive files at ${archive.tempDir}`);
+    }
+  }
 }
 
 async function handleConfig(positionals) {
@@ -342,19 +624,11 @@ async function handleCommand(command, positionals, options) {
     case "upload": {
       const filePath = positionals[1];
       if (!filePath) {
-        fail("Usage: gxyun-pan upload <filePath> [--folder <folderId>]");
+        fail(
+          "Usage: gxyun-pan upload <filePath> [--folder <folderId>] [--split-size-mb <mb>] [--keep-parts]",
+        );
       }
-
-      const absolutePath = path.resolve(filePath);
-      await stat(absolutePath);
-      const formData = new FormData();
-      const file = new File([await readFile(absolutePath)], path.basename(absolutePath));
-      formData.set("file", file);
-      if (options.folder) {
-        formData.set("folder_id", String(Number(options.folder)));
-      }
-
-      return request("uploadUserFile", { apiKey, authMode, formData });
+      return uploadWithAutoSplit(apiKey, authMode, filePath, options);
     }
     case "delete":
       return request("deleteFile", {
@@ -461,11 +735,17 @@ module.exports = {
   getConfigDir,
   getConfigPath,
   loadConfig,
+  logInfo,
   normalizeIds,
   parseArgs,
   request,
+  buildUploadStream,
+  iterateUploadBody,
+  createSplitArchive,
   requireAnyIds,
   resolveAuthMode,
   resolveApiKey,
   saveConfig,
+  uploadFile,
+  uploadWithAutoSplit,
 };
