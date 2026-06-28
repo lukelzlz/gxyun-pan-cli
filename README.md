@@ -43,6 +43,12 @@ npm run build:macos
 npm run build:linux
 ```
 
+构建 Linux x86_64：
+
+```bash
+npm run build:linux-x64
+```
+
 一次构建两个目标：
 
 ```bash
@@ -53,6 +59,7 @@ npm run build
 
 - `dist/gxyun-pan-macos-arm64`
 - `dist/gxyun-pan-linux-arm64`
+- `dist/gxyun-pan-linux-x64`
 
 如果网络较慢，可以在构建前挂代理：
 
