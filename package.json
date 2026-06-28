@@ -1,0 +1,21 @@
+{
+  "name": "gxyun-pan-cli",
+  "version": "0.1.0",
+  "description": "CLI for Guanxingyun cloud drive APIs",
+  "bin": {
+    "gxyun-pan": "./bin/gxyun-pan.js"
+  },
+  "scripts": {
+    "test": "node --test",
+    "build:macos": "pkg . --targets node18-macos-arm64 --output dist/gxyun-pan-macos-arm64",
+    "build:linux": "pkg . --targets node18-linux-arm64 --output dist/gxyun-pan-linux-arm64",
+    "build": "npm run build:macos && npm run build:linux"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "pkg": "^5.8.1"
+  },
+  "license": "MIT"
+}
